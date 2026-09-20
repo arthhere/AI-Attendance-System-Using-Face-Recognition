@@ -31,10 +31,10 @@ captured_face_encoding = None
 def get_db_connection():
     try:
         conn = pymysql.connect(
-            host="localhost",
-            user="root",
-            password="arth07",  # <-- Update your MySQL password here
-            database="ai_smart_attendance_system",
+            host="-----------", #your host 
+            user="-------------",#your user
+            password="-----------------",  # <-- Apna MySQL password dalein
+            database="-------------",       # <-- Apna database name dalein
             cursorclass=pymysql.cursors.DictCursor
         )
         return conn
