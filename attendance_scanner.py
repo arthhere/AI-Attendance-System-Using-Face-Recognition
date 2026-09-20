@@ -22,22 +22,19 @@ screen_height = root.winfo_screenheight()
 # DATABASE CONFIGURATION
 # ============================================================
 
-DB_CONFIG = {
-    "host": "localhost",
-    "user": "root",
-    "password": "arth07",  # <-- Update MySQL password here
-    "database": "ai_smart_attendance_system",
-    "cursorclass": pymysql.cursors.DictCursor
-}
-
-
 def get_db_connection():
     try:
-        return pymysql.connect(**DB_CONFIG)
+        conn = pymysql.connect(
+            host="-----------", #your host 
+            user="-------------",#your user
+            password="-----------------",  # <-- Apna MySQL password dalein
+            database="-------------",       # <-- Apna database name dalein
+            cursorclass=pymysql.cursors.DictCursor
+        )
+        return conn
     except Exception as e:
-        print(f"[ERROR] Database connection failed: {e}")
+        print(f"Database Connection Error: {e}")
         return None
-
 
 # ============================================================
 # PRE-LOAD ENCODINGS FROM MYSQL
