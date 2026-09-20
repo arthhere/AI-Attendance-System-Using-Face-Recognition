@@ -45,15 +45,15 @@ YEARS_LIST = [str(y) for y in range(now_real.year - 3, now_real.year + 4)]
 def get_db_connection():
     try:
         conn = pymysql.connect(
-            host="localhost",
-            user="root",
-            password="arth07",
-            database="ai_smart_attendance_system",
+            host="-----------", #your host 
+            user="-------------",#your user
+            password="-----------------",  # <-- Apna MySQL password dalein
+            database="-------------",       # <-- Apna database name dalein
             cursorclass=pymysql.cursors.DictCursor
         )
         return conn
     except Exception as e:
-        print(f"[ERROR] DB Error: {e}")
+        print(f"Database Connection Error: {e}")
         return None
 
 def fetch_employee_base_info(e_id):
