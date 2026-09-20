@@ -1,0 +1,620 @@
+from tkinter import *
+from tkinter import ttk, messagebox
+from PIL import Image, ImageTk, ImageDraw
+import sys
+import subprocess
+import pymysql
+import os
+import time
+import calendar
+from datetime import datetime
+
+# Admin ID passed from admin_login.py via sys.argv
+admin_id = sys.argv[1] if len(sys.argv) > 1 else "1001"
+
+root = Tk()
+root.title("AI Smart Attendance System - Admin Command Hub")
+root.state("zoomed")
+
+screen_width = root.winfo_screenwidth()
+screen_height = root.winfo_screenheight()
+
+# State for tracking selected date and calendar navigation
+now_real = datetime.now()
+selected_year = IntVar(value=now_real.year)
+selected_month_name = StringVar(value=now_real.strftime("%B"))
+active_selected_date_str = now_real.strftime("%Y-%m-%d")
+
+MONTH_NAMES = list(calendar.month_name)[1:]
+YEARS_LIST = [str(y) for y in range(now_real.year - 3, now_real.year + 4)]
+
+# Force Dark Theme on Dropdown listboxes
+root.option_add("*TCombobox*Listbox.background", "#111622")
+root.option_add("*TCombobox*Listbox.foreground", "#00F0FF")
+root.option_add("*TCombobox*Listbox.selectBackground", "#1E293B")
+root.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
+root.option_add("*TCombobox*Listbox.font", ("Segoe UI", 9, "bold"))
+
+
+# ============================================================
+# DATABASE CONNECTION & QUERIES
+# ============================================================
+
+def get_db_connection():
+    try:
+        conn = pymysql.connect(
+            host="---------",# your host
+            user="--------", # your user
+            password="-------",  # <-- Update MySQL password here
+            database="----------------------", # your database
+            cursorclass=pymysql.cursors.DictCursor
+        )
+        return conn
+    except Exception as e:
+        print(f"[ERROR] DB Error: {e}")
+        return None
+
+
+def fetch_admin_details(a_id):
+    conn = get_db_connection()
+    if not conn:
+        return None
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT * FROM admins WHERE admin_id = %s", (a_id,))
+            return cursor.fetchone()
+    except Exception as err:
+        print(f"[ERROR] Admin query error: {err}")
+        return None
+    finally:
+        conn.close()
+
+
+admin_data = fetch_admin_details(admin_id)
+
+if not admin_data:
+    admin_data = {
+        "admin_id": admin_id,
+        "admin_name": "Admin Controller",
+        "department": "Computer Science & AI",
+        "email_id": "admin@company.com"
+    }
+
+admin_dept = admin_data.get("department", "All")
+
+
+# ============================================================
+# DATE-WISE PERSONNEL ATTENDANCE FETCH
+# ============================================================
+
+def fetch_attendance_by_date(target_date_str, search_query=""):
+    conn = get_db_connection()
+    if not conn:
+        return []
+
+    records = []
+    try:
+        with conn.cursor() as cursor:
+            # LEFT JOIN ensures all employees are listed, marking those without punch as 'ABSENT'
+            base_sql = """
+                SELECT 
+                    e.emp_id, 
+                    e.emp_name, 
+                    COALESCE(e.phone_no, 'N/A') AS phone_no, 
+                    e.department,
+                    COALESCE(a.time, '--:--:--') AS time,
+                    CASE 
+                        WHEN a.status IS NOT NULL THEN a.status
+                        ELSE 'ABSENT'
+                    END AS status
+                FROM employees e
+                LEFT JOIN attendance a 
+                    ON e.emp_id = a.emp_id AND a.date = %s
+                WHERE (e.department = %s OR %s = 'All')
+            """
+            params = [target_date_str, admin_dept, admin_dept]
+
+            search_query = search_query.strip()
+            if search_query:
+                base_sql += " AND (e.emp_id LIKE %s OR e.emp_name LIKE %s)"
+                search_param = f"%{search_query}%"
+                params.extend([search_param, search_param])
+
+            base_sql += " ORDER BY e.emp_id ASC"
+
+            cursor.execute(base_sql, tuple(params))
+            records = cursor.fetchall()
+    except Exception as err:
+        print(f"[ERROR] Attendance by Date Query Error: {err}")
+    finally:
+        conn.close()
+
+    return records
+
+
+# ============================================================
+# LOGOUT POPUP
+# ============================================================
+
+def confirm_logout():
+    confirm_win = Toplevel(root)
+    confirm_win.title("Confirm Sign Out")
+    confirm_win.overrideredirect(True)
+    confirm_win.config(bg="#0B0E14")
+
+    modal_w, modal_h = 360, 200
+    pos_x = (screen_width - modal_w) // 2
+    pos_y = (screen_height - modal_h) // 2
+    confirm_win.geometry(f"{modal_w}x{modal_h}+{pos_x}+{pos_y}")
+    confirm_win.grab_set()
+
+    box = Frame(confirm_win, bg="#111622", highlightthickness=2, highlightbackground="#EF4444")
+    box.pack(fill=BOTH, expand=True)
+
+    Label(box, text="⏻", font=("Segoe UI", 26, "bold"), fg="#EF4444", bg="#111622").pack(pady=(18, 0))
+    Label(box, text="CONFIRM LOGOUT", font=("Consolas", 11, "bold"), fg="#EF4444", bg="#111622").pack()
+    Label(box, text="Terminate Administrator session?", font=("Segoe UI", 9), fg="#94A3B8", bg="#111622").pack(
+        pady=(6, 16))
+
+    btn_frame = Frame(box, bg="#111622")
+    btn_frame.pack(fill="x", padx=30)
+
+    def action_yes():
+        confirm_win.destroy()
+        root.destroy()
+        subprocess.Popen([sys.executable, "admin_login.py"])
+
+    Button(btn_frame, text="YES, LOGOUT", font=("Segoe UI", 9, "bold"), bg="#EF4444", fg="#FFFFFF",
+           bd=0, cursor="hand2", padx=14, pady=6, command=action_yes).pack(side=LEFT, expand=True, fill="x",
+                                                                           padx=(0, 6))
+
+    Button(btn_frame, text="CANCEL", font=("Segoe UI", 9, "bold"), bg="#1E293B", fg="#94A3B8",
+           bd=0, cursor="hand2", padx=14, pady=6, command=confirm_win.destroy).pack(side=RIGHT, expand=True, fill="x",
+                                                                                    padx=(6, 0))
+
+
+# ============================================================
+# BACKGROUND SETUP
+# ============================================================
+
+bg_path = r"C:\Users\arthc\Pictures\attendance.jpg"
+try:
+    raw_img = Image.open(bg_path).convert("RGBA").resize((screen_width, screen_height))
+except Exception:
+    raw_img = Image.new("RGBA", (screen_width, screen_height), (11, 14, 20, 255))
+
+tint = Image.new("RGBA", (screen_width, screen_height), (7, 10, 16, 220))
+draw = ImageDraw.Draw(tint)
+nav_h = 75
+draw.rounded_rectangle((30, 20, screen_width - 30, nav_h + 20), radius=16, fill=(18, 24, 38, 185))
+
+Display_Bg = ImageTk.PhotoImage(Image.alpha_composite(raw_img, tint))
+canvas = Canvas(root, width=screen_width, height=screen_height, highlightthickness=0, bd=0)
+canvas.pack(fill=BOTH, expand=True)
+canvas.create_image(0, 0, image=Display_Bg, anchor="nw")
+
+# ============================================================
+# TOP NAVBAR
+# ============================================================
+
+canvas.create_text(60, 58, text="⬡", font=("Segoe UI", 24, "bold"), fill="#00F0FF", anchor="w")
+canvas.create_text(95, 58, text="POLY-VISION ADMIN", font=("Segoe UI", 16, "bold"), fill="#FFFFFF", anchor="w")
+canvas.create_text(300, 59, text=f"|  Admin: {admin_data.get('admin_name')}  •  Dept: {admin_dept}",
+                   font=("Segoe UI", 11), fill="#64748B", anchor="w")
+
+clock_text_id = canvas.create_text(screen_width - 220, 58, text="", font=("Consolas", 12, "bold"), fill="#00F0FF",
+                                   anchor="e")
+
+
+def update_clock():
+    canvas.itemconfig(clock_text_id, text=time.strftime("%I:%M:%S %p  •  %d %b %Y"))
+    root.after(1000, update_clock)
+
+
+update_clock()
+
+logout_btn = Button(root, text="LOGOUT ⏻", font=("Consolas", 9, "bold"), bg="#1E293B", fg="#EF4444",
+                    bd=0, highlightthickness=1, highlightbackground="#334155", padx=16, pady=6, cursor="hand2",
+                    command=confirm_logout)
+logout_btn.place(x=screen_width - 170, y=43)
+
+# ============================================================
+# ADMIN METRICS BAR
+# ============================================================
+
+metric_y = int(screen_height * 0.14)
+metric_w = (screen_width - 120) // 3
+metric_h = 92
+
+
+def make_metric(x, title, value, subtext, val_color="#FFFFFF"):
+    card = Frame(root, bg="#111622", highlightthickness=1, highlightbackground="#1E293B")
+    card.place(x=x, y=metric_y, width=metric_w, height=metric_h)
+    Label(card, text=title, font=("Consolas", 8, "bold"), fg="#64748B", bg="#111622").pack(anchor="w", padx=18,
+                                                                                           pady=(10, 2))
+    lbl_val = Label(card, text=value, font=("Segoe UI", 16, "bold"), fg=val_color, bg="#111622")
+    lbl_val.pack(anchor="w", padx=18)
+    lbl_sub = Label(card, text=subtext, font=("Segoe UI", 8), fg="#94A3B8", bg="#111622")
+    lbl_sub.pack(anchor="w", padx=18, pady=(2, 6))
+    return lbl_val, lbl_sub
+
+
+conn = get_db_connection()
+total_dept_students = 0
+if conn:
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) as cnt FROM employees WHERE department = %s OR %s = 'All'",
+                        (admin_dept, admin_dept))
+            total_dept_students = cur.fetchone()["cnt"]
+    finally:
+        conn.close()
+
+make_metric(50, "DEPARTMENT TOTAL", f"{total_dept_students} EMPLOYEE", f"Assigned Domain: {admin_dept}", "#00F0FF")
+metric_date_title, metric_date_sub = make_metric(50 + metric_w + 10, "INSPECTING DATE", active_selected_date_str,
+                                                 "Click calendar date to switch", "#10B981")
+metric_present_count_lbl, metric_present_sub = make_metric(50 + (metric_w + 10) * 2, "DATE ATTENDANCE RATIO", "--",
+                                                           "Present vs Absent", "#F59E0B")
+
+# ============================================================
+# WORKSPACE SPLIT: CALENDAR (LEFT) & PERSONNEL TABLE (RIGHT)
+# ============================================================
+
+workspace_y = metric_y + metric_h + 14
+workspace_w = screen_width - 100
+workspace_h = screen_height - workspace_y - 45
+
+cal_width = 390
+table_width = workspace_w - cal_width - 16
+
+# --- 1. LEFT PANEL: INTERACTIVE ADMIN CALENDAR ---
+cal_card = Frame(root, bg="#111622", highlightthickness=1, highlightbackground="#1E293B")
+cal_card.place(x=50, y=workspace_y, width=cal_width, height=workspace_h)
+
+cal_top = Frame(cal_card, bg="#0F1420", padx=8, pady=8)
+cal_top.pack(fill="x")
+
+style = ttk.Style()
+style.theme_use("clam")
+
+style.configure(
+    "AdminCal.TCombobox",
+    fieldbackground="#111622",
+    background="#1E293B",
+    foreground="#00F0FF",
+    arrowcolor="#00F0FF",
+    bordercolor="#1E293B",
+    darkcolor="#111622",
+    lightcolor="#111622",
+    selectbackground="#1E293B",
+    selectforeground="#00F0FF",
+    font=("Segoe UI", 9, "bold")
+)
+style.map(
+    "AdminCal.TCombobox",
+    fieldbackground=[("readonly", "#111622")],
+    foreground=[("readonly", "#00F0FF")],
+    background=[("readonly", "#1E293B")]
+)
+
+
+def on_cal_combo_change(event=None):
+    m_name = selected_month_name.get()
+    m_idx = MONTH_NAMES.index(m_name) + 1
+    y_val = selected_year.get()
+    render_admin_calendar(y_val, m_idx)
+
+
+def cal_step_prev():
+    m_idx = MONTH_NAMES.index(selected_month_name.get()) + 1
+    y_val = selected_year.get()
+    if m_idx == 1:
+        m_idx = 12
+        y_val -= 1
+    else:
+        m_idx -= 1
+    selected_year.set(y_val)
+    selected_month_name.set(MONTH_NAMES[m_idx - 1])
+    render_admin_calendar(y_val, m_idx)
+
+
+def cal_step_next():
+    m_idx = MONTH_NAMES.index(selected_month_name.get()) + 1
+    y_val = selected_year.get()
+    if m_idx == 12:
+        m_idx = 1
+        y_val += 1
+    else:
+        m_idx += 1
+    selected_year.set(y_val)
+    selected_month_name.set(MONTH_NAMES[m_idx - 1])
+    render_admin_calendar(y_val, m_idx)
+
+
+btn_arrow_left = Button(cal_top, text="◀", font=("Segoe UI", 9, "bold"), bg="#1E293B", fg="#00F0FF",
+                        activebackground="#00F0FF", activeforeground="#0B0E14", bd=0, cursor="hand2", padx=7, pady=2,
+                        command=cal_step_prev)
+btn_arrow_left.pack(side=LEFT, padx=(2, 5))
+
+month_combo = ttk.Combobox(cal_top, textvariable=selected_month_name, values=MONTH_NAMES, state="readonly", width=10,
+                           style="AdminCal.TCombobox")
+month_combo.pack(side=LEFT, padx=3)
+month_combo.bind("<<ComboboxSelected>>", on_cal_combo_change)
+
+year_combo = ttk.Combobox(cal_top, textvariable=selected_year, values=YEARS_LIST, state="readonly", width=6,
+                          style="AdminCal.TCombobox")
+year_combo.pack(side=LEFT, padx=3)
+year_combo.bind("<<ComboboxSelected>>", on_cal_combo_change)
+
+btn_arrow_right = Button(cal_top, text="▶", font=("Segoe UI", 9, "bold"), bg="#1E293B", fg="#00F0FF",
+                         activebackground="#00F0FF", activeforeground="#0B0E14", bd=0, cursor="hand2", padx=7, pady=2,
+                         command=cal_step_next)
+btn_arrow_right.pack(side=LEFT, padx=(5, 2))
+
+
+def cal_jump_today():
+    today = datetime.now()
+    selected_year.set(today.year)
+    selected_month_name.set(today.strftime("%B"))
+    select_specific_date(today.strftime("%Y-%m-%d"))
+    render_admin_calendar(today.year, today.month)
+
+
+btn_today = Button(cal_top, text="TODAY", font=("Consolas", 8, "bold"), bg="#111622", fg="#38BDF8",
+                   activebackground="#38BDF8", activeforeground="#0B0E14", bd=0, highlightthickness=1,
+                   highlightbackground="#1E293B", cursor="hand2", padx=8, pady=2, command=cal_jump_today)
+btn_today.pack(side=RIGHT, padx=2)
+
+cal_grid = Frame(cal_card, bg="#111622")
+cal_grid.pack(fill="x", padx=12, pady=(10, 4))
+
+for col in range(7):
+    cal_grid.grid_columnconfigure(col, weight=1, minsize=48)
+
+day_headers = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
+for col_idx, d_name in enumerate(day_headers):
+    Label(cal_grid, text=d_name, font=("Consolas", 8, "bold"), fg="#64748B", bg="#111622").grid(row=0, column=col_idx,
+                                                                                                pady=(0, 6),
+                                                                                                sticky="nsew")
+
+days_matrix_frame = Frame(cal_grid, bg="#111622")
+days_matrix_frame.grid(row=1, column=0, columnspan=7, sticky="nsew")
+
+for col in range(7):
+    days_matrix_frame.grid_columnconfigure(col, weight=1, minsize=48)
+
+cal_footer = Frame(cal_card, bg="#0F1420", padx=12, pady=8)
+cal_footer.pack(side=BOTTOM, fill="x")
+
+Label(cal_footer, text="● Cyan = Active Date Selected", font=("Segoe UI", 8, "bold"), fg="#00F0FF", bg="#0F1420").pack(
+    side=LEFT)
+Label(cal_footer, text="Click date to inspect roster", font=("Segoe UI", 7), fg="#64748B", bg="#0F1420").pack(
+    side=RIGHT)
+
+# --- 2. RIGHT PANEL: PERSONNEL ATTENDANCE ROSTER ---
+table_card = Frame(root, bg="#111622", highlightthickness=1, highlightbackground="#1E293B")
+table_card.place(x=50 + cal_width + 16, y=workspace_y, width=table_width, height=workspace_h)
+
+# Search & Controls Bar
+control_bar = Frame(table_card, bg="#0F1420", padx=14, pady=8)
+control_bar.pack(fill="x")
+
+Label(
+    control_bar,
+    text=f"🔍 FILTER EMPLOYEE:",
+    font=("Consolas", 9, "bold"),
+    fg="#00F0FF",
+    bg="#0F1420"
+).pack(side=LEFT, padx=(0, 8))
+
+search_entry_box = Frame(control_bar, bg="#1E293B", padx=1, pady=1)
+search_entry_box.pack(side=LEFT, padx=4)
+
+search_var = StringVar()
+search_entry = Entry(
+    search_entry_box,
+    textvariable=search_var,
+    font=("Segoe UI", 9),
+    bg="#111622",
+    fg="#FFFFFF",
+    insertbackground="#00F0FF",
+    bd=0,
+    width=24
+)
+search_entry.pack(ipady=4, padx=6)
+
+
+def execute_search(event=None):
+    load_personnel_table(active_selected_date_str, search_var.get().strip())
+
+
+def reset_search():
+    search_var.set("")
+    load_personnel_table(active_selected_date_str, "")
+
+
+search_entry.bind("<Return>", execute_search)
+
+Button(control_bar, text="SEARCH", font=("Segoe UI", 8, "bold"), bg="#00F0FF", fg="#0B0E14",
+       bd=0, cursor="hand2", padx=12, pady=4, command=execute_search).pack(side=LEFT, padx=4)
+
+Button(control_bar, text="CLEAR", font=("Segoe UI", 8, "bold"), bg="#1E293B", fg="#94A3B8",
+       bd=0, cursor="hand2", padx=10, pady=4, command=reset_search).pack(side=LEFT, padx=2)
+
+table_status_title = Label(
+    control_bar,
+    text=f"ROSTER FOR: {active_selected_date_str}",
+    font=("Consolas", 10, "bold"),
+    fg="#10B981",
+    bg="#0F1420"
+)
+table_status_title.pack(side=RIGHT, padx=4)
+
+# Setup Treeview Table
+style.configure(
+    "AdminTree.Treeview",
+    background="#0B0E14",
+    foreground="#E2E8F0",
+    fieldbackground="#0B0E14",
+    rowheight=30,
+    font=("Segoe UI", 9)
+)
+style.configure(
+    "AdminTree.Treeview.Heading",
+    background="#1E293B",
+    foreground="#00F0FF",
+    font=("Consolas", 9, "bold"),
+    relief="flat"
+)
+style.map("AdminTree.Treeview", background=[("selected", "#1E293B")])
+
+columns = ("emp_id", "emp_name", "phone_no", "dept", "time", "status")
+tree = ttk.Treeview(table_card, columns=columns, show="headings", style="AdminTree.Treeview")
+
+tree.heading("emp_id", text="EMP ID")
+tree.heading("emp_name", text="EMPLOYEE NAME")
+tree.heading("phone_no", text="CONTACT NUMBER")
+tree.heading("dept", text="DEPARTMENT")
+tree.heading("time", text="TIMESTAMP")
+tree.heading("status", text="STATUS")
+
+tree.column("emp_id", width=80, anchor="center")
+tree.column("emp_name", width=170, anchor="w")
+tree.column("phone_no", width=130, anchor="center")
+tree.column("dept", width=140, anchor="w")
+tree.column("time", width=110, anchor="center")
+tree.column("status", width=95, anchor="center")
+
+scrollbar = ttk.Scrollbar(table_card, orient=VERTICAL, command=tree.yview)
+tree.configure(yscrollcommand=scrollbar.set)
+scrollbar.pack(side=RIGHT, fill=Y, pady=(6, 6))
+tree.pack(fill=BOTH, expand=True, padx=(10, 0), pady=(6, 6))
+
+# Tag configurations for Present / Absent highlights
+tree.tag_configure("present_tag", foreground="#34D399")
+tree.tag_configure("absent_tag", foreground="#F87171")
+
+
+# ============================================================
+# INTERACTION & CALENDAR RENDERING LOGIC
+# ============================================================
+
+def select_specific_date(target_date_str):
+    global active_selected_date_str
+    active_selected_date_str = target_date_str
+    metric_date_title.config(text=active_selected_date_str)
+    table_status_title.config(text=f"ROSTER FOR: {active_selected_date_str}")
+
+    # Reload Table for this selected date
+    load_personnel_table(active_selected_date_str, search_var.get().strip())
+
+    # Refresh calendar cells highlight
+    m_idx = MONTH_NAMES.index(selected_month_name.get()) + 1
+    render_admin_calendar(selected_year.get(), m_idx)
+
+
+def render_admin_calendar(target_year, target_month):
+    for widget in days_matrix_frame.winfo_children():
+        widget.destroy()
+
+    month_matrix = calendar.monthcalendar(target_year, target_month)
+
+    for r_idx, week in enumerate(month_matrix):
+        for c_idx, day_num in enumerate(week):
+            if day_num == 0:
+                empty_lbl = Label(days_matrix_frame, text="", bg="#111622", width=4, height=1)
+                empty_lbl.grid(row=r_idx, column=c_idx, padx=2, pady=2)
+            else:
+                date_str = f"{target_year}-{target_month:02d}-{day_num:02d}"
+                is_selected = (date_str == active_selected_date_str)
+                is_sunday = (c_idx == 6)
+
+                if is_selected:
+                    cell_bg = "#111E2E"
+                    cell_fg = "#00F0FF"
+                    border_col = "#00F0FF"
+                else:
+                    cell_bg = "#0B0E14"
+                    cell_fg = "#475569" if is_sunday else "#94A3B8"
+                    border_col = "#1E293B"
+
+                day_box = Frame(
+                    days_matrix_frame,
+                    bg=cell_bg,
+                    highlightthickness=1,
+                    highlightbackground=border_col,
+                    width=42,
+                    height=28,
+                    cursor="hand2"
+                )
+                day_box.grid_propagate(False)
+                day_box.grid(row=r_idx, column=c_idx, padx=2, pady=2)
+
+                lbl = Label(
+                    day_box,
+                    text=str(day_num),
+                    font=("Consolas", 9, "bold"),
+                    bg=cell_bg,
+                    fg=cell_fg,
+                    cursor="hand2"
+                )
+                lbl.place(relx=0.5, rely=0.5, anchor="center")
+
+                def make_click_handler(d=date_str):
+                    return lambda e: select_specific_date(d)
+
+                day_box.bind("<Button-1>", make_click_handler())
+                lbl.bind("<Button-1>", make_click_handler())
+
+
+def load_personnel_table(target_date_str, query=""):
+    for item in tree.get_children():
+        tree.delete(item)
+
+    records = fetch_attendance_by_date(target_date_str, query)
+
+    present_count = 0
+    total_count = len(records)
+
+    if records:
+        for r in records:
+            status_val = r["status"].upper()
+            tag_name = "present_tag" if status_val == "PRESENT" else "absent_tag"
+
+            if status_val == "PRESENT":
+                present_count += 1
+
+            tree.insert("", "end", values=(
+                f"#{r['emp_id']}",
+                r['emp_name'],
+                r['phone_no'],
+                r['department'],
+                r['time'],
+                status_val
+            ), tags=(tag_name,))
+    else:
+        tree.insert("", "end", values=("-", "No Personnel Found Matching Criteria", "-", "-", "-", "-"))
+
+    # Update metric ratio
+    rate_str = f"{(present_count / total_count * 100):.1f}%" if total_count > 0 else "0.0%"
+    metric_present_count_lbl.config(text=f"{present_count} / {total_count} Present ({rate_str})")
+    metric_present_sub.config(text=f"Total: {total_count} | Absent: {total_count - present_count}")
+
+
+# Initialize Default View
+render_admin_calendar(selected_year.get(), MONTH_NAMES.index(selected_month_name.get()) + 1)
+load_personnel_table(active_selected_date_str)
+
+# ============================================================
+# FOOTER
+# ============================================================
+
+canvas.create_text(
+    screen_width // 2,
+    screen_height - 20,
+    text="ADMIN COMMAND CONSOLE  •  DEPARTMENTAL DATE-WISE ROSTER INSPECTOR  •  BIOMETRIC AUDIT VERIFIED",
+    font=("Consolas", 9),
+    fill="#475569"
+)
+
+root.mainloop()
