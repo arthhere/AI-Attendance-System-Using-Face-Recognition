@@ -21,10 +21,10 @@ screen_height = root.winfo_screenheight()
 def get_db_connection():
     try:
         conn = pymysql.connect(
-            host="localhost",
-            user="root",
-            password="arth07",  # <-- Apna MySQL password dalein
-            database="ai_smart_attendance_system",       # <-- Apna database name dalein
+            host="-----------", #your host 
+            user="-------------",#your user
+            password="-----------------",  # <-- Apna MySQL password dalein
+            database="-------------",       # <-- Apna database name dalein
             cursorclass=pymysql.cursors.DictCursor
         )
         return conn
