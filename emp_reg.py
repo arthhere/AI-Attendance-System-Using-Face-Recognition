@@ -1,6 +1,6 @@
 from tkinter import *
-from tkinter import ttk, messagebox
-from PIL import Image, ImageTk, ImageDraw
+from tkinter import ttk, messagebox, filedialog
+from PIL import Image, ImageTk, ImageDraw, ImageOps
 import cv2
 import numpy as np
 import pymysql
@@ -31,10 +31,10 @@ captured_face_encoding = None
 def get_db_connection():
     try:
         conn = pymysql.connect(
-            host="-----------", #your host 
-            user="-------------",#your user
-            password="-----------------",  # <-- Apna MySQL password dalein
-            database="-------------",       # <-- Apna database name dalein
+            host="localhost",
+            user="root",
+            password="",  # <-- Update your MySQL password here
+            database="ai_smart_attendance_system",
             cursorclass=pymysql.cursors.DictCursor
         )
         return conn
@@ -284,7 +284,7 @@ blood_entry = create_input_field(form_frame, "BLOOD GROUP", "e.g. O+ / B+", 320,
 address_entry = create_input_field(form_frame, "RESIDENTIAL ADDRESS", "City, State", 320, 186)
 
 # ============================================================
-# CAMERA HUD & BIOMETRIC CAPTURE
+# CAMERA HUD & BIOMETRIC CAPTURE (WITH UPLOAD OPTION)
 # ============================================================
 
 cam_frame = Frame(
@@ -302,19 +302,19 @@ lbl_cam_title = Label(
     fg="#00F0FF",
     bg="#0D1B2A"
 )
-lbl_cam_title.pack(pady=(16, 6))
+lbl_cam_title.pack(pady=(14, 4))
 
 camera_label = Label(cam_frame, bd=0, bg="#000000")
-camera_label.pack(pady=4)
+camera_label.pack(pady=2)
 
 photo_status = Label(
     cam_frame,
-    text="● Awaiting Face Alignment",
-    font=("Consolas", 9, "bold"),
+    text="● Awaiting Biometric Data",
+    font=("Consolas", 8, "bold"),
     fg="#F59E0B",
     bg="#0D1B2A"
 )
-photo_status.pack(pady=(8, 4))
+photo_status.pack(pady=(4, 2))
 
 cap = cv2.VideoCapture(0)
 
@@ -323,7 +323,7 @@ def show_camera():
         ret, frame = cap.read()
         if ret:
             frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            frame_resized = cv2.resize(frame_rgb, (210, 230))
+            frame_resized = cv2.resize(frame_rgb, (200, 180))
             img_camera = Image.fromarray(frame_resized)
             img_tk = ImageTk.PhotoImage(image=img_camera)
             camera_label.img_tk = img_tk
@@ -345,14 +345,12 @@ def click_photo():
     rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     gray = cv2.cvtColor(rgb_frame, cv2.COLOR_RGB2GRAY)
 
-    # 1. Darkness / Under-exposure Check
     brightness = np.mean(gray)
     if brightness < 30:
         photo_status.config(text="❌ Too Dark / Low Light!", fg="#EF4444")
         messagebox.showerror("Lighting Error", "Frame is under-exposed or too dark.\nPlease position under adequate lighting.")
         return
 
-    # 2. Face Detection
     encodings = face_recognition.face_encodings(rgb_frame)
     face_locations = face_recognition.face_locations(rgb_frame)
 
@@ -365,7 +363,6 @@ def click_photo():
         messagebox.showerror("Biometric Error", "Multiple faces detected in frame.\nOnly one employee must be enrolled at a time.")
         return
 
-    # 3. Sharpness Check on Cropped Face Region
     top, right, bottom, left = face_locations[0]
     face_roi = gray[top:bottom, left:right]
     blur_score = cv2.Laplacian(face_roi, cv2.CV_64F).var()
@@ -377,7 +374,7 @@ def click_photo():
 
     temp_id = emp_id_entry.get().strip()
     if not temp_id or temp_id == "e.g. 101":
-        temp_id = "temp_register"
+        temp_id = f"temp_{int(time.time())}"
 
     temp_path = f"assets/employees/{temp_id}.jpg"
     cv2.imwrite(temp_path, frame)
@@ -385,23 +382,88 @@ def click_photo():
     captured_image_path = temp_path
     captured_face_encoding = json.dumps(encodings[0].tolist())
 
-    photo_status.config(text="✅ 128-d Vector Encoded", fg="#10B981")
-    messagebox.showinfo("Biometrics Verified", "Facial embedding vector successfully encoded.")
+    photo_status.config(text="✅ Live Face Vector Captured", fg="#10B981")
+    messagebox.showinfo("Biometrics Verified", "Live facial embedding vector successfully encoded.")
+
+def upload_passport_photo():
+    global captured_image_path, captured_face_encoding
+
+    file_path = filedialog.askopenfilename(
+        title="Select Passport Size Photo",
+        filetypes=[("Image Files", "*.jpg *.jpeg *.JPG *.JPEG *.png *.PNG")]
+    )
+    if not file_path:
+        return
+
+    try:
+        pil_img = Image.open(file_path)
+        pil_img = ImageOps.exif_transpose(pil_img)
+        pil_img = pil_img.resize((300, 350))
+
+        temp_id = emp_id_entry.get().strip()
+        if not temp_id or temp_id == "e.g. 101":
+            temp_id = f"temp_{int(time.time())}"
+
+        save_path = f"assets/employees/{temp_id}.jpg"
+        pil_img.save(save_path)
+
+        img_cv = cv2.imread(save_path)
+        rgb_frame = cv2.cvtColor(img_cv, cv2.COLOR_BGR2RGB)
+        encodings = face_recognition.face_encodings(rgb_frame)
+
+        if len(encodings) == 0:
+            photo_status.config(text="❌ No Face in Uploaded Image!", fg="#EF4444")
+            messagebox.showerror("Biometric Error", "No face detected in the selected image. Please upload a clear passport photo.")
+            return
+        elif len(encodings) > 1:
+            photo_status.config(text="❌ Multiple Faces in Upload!", fg="#EF4444")
+            messagebox.showerror("Biometric Error", "Multiple faces detected. Please upload an image with a single person.")
+            return
+
+        captured_image_path = save_path
+        captured_face_encoding = json.dumps(encodings[0].tolist())
+
+        # Update preview on camera label
+        img_resized = pil_img.resize((200, 180))
+        img_tk = ImageTk.PhotoImage(image=img_resized)
+        camera_label.img_tk = img_tk
+        camera_label.config(image=img_tk)
+
+        photo_status.config(text="✅ Uploaded Photo Encoded", fg="#10B981")
+        messagebox.showinfo("Success", "Passport photo uploaded, corrected & face vector extracted!")
+
+    except Exception as err:
+        messagebox.showerror("Error", f"Failed to process image: {err}")
 
 capture_btn = Button(
     cam_frame,
-    text="📸 CAPTURE BIOMETRIC",
-    font=("Segoe UI", 10, "bold"),
+    text="📸 CAPTURE LIVE BIOMETRIC",
+    font=("Segoe UI", 9, "bold"),
     bg="#00F0FF",
     fg="#0B0E14",
     activebackground="#FFFFFF",
     activeforeground="#0B0E14",
     bd=0,
     cursor="hand2",
-    pady=7,
+    pady=6,
     command=click_photo
 )
-capture_btn.pack(fill="x", padx=25, pady=(10, 4))
+capture_btn.pack(fill="x", padx=15, pady=(4, 2))
+
+upload_btn = Button(
+    cam_frame,
+    text="📁 UPLOAD PASSPORT PHOTO",
+    font=("Segoe UI", 9, "bold"),
+    bg="#1E293B",
+    fg="#00F0FF",
+    activebackground="#00F0FF",
+    activeforeground="#0B0E14",
+    bd=0,
+    cursor="hand2",
+    pady=6,
+    command=upload_passport_photo
+)
+upload_btn.pack(fill="x", padx=15, pady=(2, 6))
 
 # ============================================================
 # RESET FIELDS
@@ -431,7 +493,7 @@ def clear_fields():
     dept_combobox.set("Select Department")
     captured_image_path = None
     captured_face_encoding = None
-    photo_status.config(text="● Awaiting Face Alignment", fg="#F59E0B")
+    photo_status.config(text="● Awaiting Biometric Data", fg="#F59E0B")
 
 # ============================================================
 # REGISTRATION LOGIC WITH BCRYPT & MYSQL
@@ -467,7 +529,7 @@ def register_employee():
         return
 
     if not captured_image_path or not captured_face_encoding:
-        messagebox.showerror("Biometric Required", "Please capture facial biometric prior to submission.")
+        messagebox.showerror("Biometric Required", "Please capture facial biometric or upload a passport photo prior to submission.")
         return
 
     salt = bcrypt.gensalt()
