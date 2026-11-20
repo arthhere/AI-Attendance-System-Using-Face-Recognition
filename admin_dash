@@ -1,15 +1,18 @@
 from tkinter import *
-from tkinter import ttk, messagebox
-from PIL import Image, ImageTk, ImageDraw
+from tkinter import ttk, messagebox, filedialog
+from PIL import Image, ImageTk, ImageDraw, ImageOps
 import sys
 import subprocess
 import pymysql
 import os
 import time
+import json
+import cv2
+import face_recognition
 import calendar
 from datetime import datetime
+from voice_controller import VoiceCommander, speak
 
-# Admin ID passed from admin_login.py via sys.argv
 admin_id = sys.argv[1] if len(sys.argv) > 1 else "1001"
 
 root = Tk()
@@ -19,7 +22,6 @@ root.state("zoomed")
 screen_width = root.winfo_screenwidth()
 screen_height = root.winfo_screenheight()
 
-# State for tracking selected date and calendar navigation
 now_real = datetime.now()
 selected_year = IntVar(value=now_real.year)
 selected_month_name = StringVar(value=now_real.strftime("%B"))
@@ -28,7 +30,6 @@ active_selected_date_str = now_real.strftime("%Y-%m-%d")
 MONTH_NAMES = list(calendar.month_name)[1:]
 YEARS_LIST = [str(y) for y in range(now_real.year - 3, now_real.year + 4)]
 
-# Force Dark Theme on Dropdown listboxes
 root.option_add("*TCombobox*Listbox.background", "#111622")
 root.option_add("*TCombobox*Listbox.foreground", "#00F0FF")
 root.option_add("*TCombobox*Listbox.selectBackground", "#1E293B")
@@ -43,10 +44,10 @@ root.option_add("*TCombobox*Listbox.font", ("Segoe UI", 9, "bold"))
 def get_db_connection():
     try:
         conn = pymysql.connect(
-            host="---------",# your host
-            user="--------", # your user
-            password="-------",  # <-- Update MySQL password here
-            database="----------------------", # your database
+            host="localhost",
+            user="root",
+            password="",         #<-------- apna mysql password daalein
+            database="ai_smart_attendance_system",
             cursorclass=pymysql.cursors.DictCursor
         )
         return conn
@@ -71,13 +72,14 @@ def fetch_admin_details(a_id):
 
 
 admin_data = fetch_admin_details(admin_id)
-
 if not admin_data:
     admin_data = {
         "admin_id": admin_id,
         "admin_name": "Admin Controller",
         "department": "Computer Science & AI",
-        "email_id": "admin@company.com"
+        "email_id": "admin@company.com",
+        "phone_no": "9876543210",
+        "photo_path": ""
     }
 
 admin_dept = admin_data.get("department", "All")
@@ -91,11 +93,9 @@ def fetch_attendance_by_date(target_date_str, search_query=""):
     conn = get_db_connection()
     if not conn:
         return []
-
     records = []
     try:
         with conn.cursor() as cursor:
-            # LEFT JOIN ensures all employees are listed, marking those without punch as 'ABSENT'
             base_sql = """
                 SELECT 
                     e.emp_id, 
@@ -113,23 +113,180 @@ def fetch_attendance_by_date(target_date_str, search_query=""):
                 WHERE (e.department = %s OR %s = 'All')
             """
             params = [target_date_str, admin_dept, admin_dept]
-
             search_query = search_query.strip()
             if search_query:
                 base_sql += " AND (e.emp_id LIKE %s OR e.emp_name LIKE %s)"
                 search_param = f"%{search_query}%"
                 params.extend([search_param, search_param])
-
             base_sql += " ORDER BY e.emp_id ASC"
-
             cursor.execute(base_sql, tuple(params))
             records = cursor.fetchall()
     except Exception as err:
         print(f"[ERROR] Attendance by Date Query Error: {err}")
     finally:
         conn.close()
-
     return records
+
+
+# ============================================================
+# FETCH SECURITY SPOOF LOGS (WITH emp_name)
+# ============================================================
+
+def fetch_security_spoof_logs():
+    conn = get_db_connection()
+    if not conn:
+        return []
+    logs = []
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS security_logs (
+                    log_id INT AUTO_INCREMENT PRIMARY KEY,
+                    attempt_time DATETIME NOT NULL,
+                    emp_name VARCHAR(100) DEFAULT 'Unknown / Intruder',
+                    threat_type VARCHAR(100) DEFAULT 'Digital Screen / Photo Spoof',
+                    screenshot_path VARCHAR(255) NOT NULL
+                )
+            """)
+            conn.commit()
+            cursor.execute("SELECT * FROM security_logs ORDER BY attempt_time DESC LIMIT 100")
+            logs = cursor.fetchall()
+    except Exception as err:
+        print(f"[ERROR] Security logs query error: {err}")
+    finally:
+        conn.close()
+    return logs
+
+
+# ============================================================
+# EDIT EMPLOYEE PROFILE MODAL
+# ============================================================
+
+def open_admin_edit_employee(emp_id_val):
+    conn = get_db_connection()
+    if not conn:
+        messagebox.showerror("Database Error", "Failed to connect to MySQL server.")
+        return
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT * FROM employees WHERE emp_id = %s", (emp_id_val,))
+            emp_info = cursor.fetchone()
+    except Exception as err:
+        messagebox.showerror("Error", f"Failed to fetch employee: {err}")
+        return
+    finally:
+        conn.close()
+
+    if not emp_info:
+        messagebox.showerror("Error", "Employee record not found.")
+        return
+
+    edit_win = Toplevel(root)
+    edit_win.title(f"Manage Employee #{emp_id_val}")
+    edit_win.geometry("540x720")
+    edit_win.resizable(False, False)
+    edit_win.config(bg="#0B0E14")
+    edit_win.grab_set()
+
+    new_photo_state = {"path": None, "encoding": None}
+
+    Label(edit_win, text=f"MANAGE EMPLOYEE: #{emp_id_val}", font=("Segoe UI", 14, "bold"), fg="#00F0FF", bg="#0B0E14").pack(pady=(18, 4))
+    Label(edit_win, text="Update record, details or facial biometrics", font=("Consolas", 9), fg="#64748B", bg="#0B0E14").pack(pady=(0, 10))
+
+    card_body = Frame(edit_win, bg="#111622", highlightthickness=1, highlightbackground="#1E293B")
+    card_body.pack(fill="both", expand=True, padx=25, pady=(0, 15))
+
+    def make_edit_field(parent, label_text, current_val):
+        box = Frame(parent, bg="#111622")
+        box.pack(fill="x", padx=20, pady=5)
+        Label(box, text=label_text, font=("Consolas", 8, "bold"), fg="#94A3B8", bg="#111622").pack(anchor="w")
+        container = Frame(box, bg="#1E293B", padx=1, pady=1)
+        container.pack(fill="x", pady=(2, 0))
+        entry = Entry(container, font=("Segoe UI", 10), bg="#0B0E14", fg="#FFFFFF", bd=0, insertbackground="#00F0FF")
+        entry.pack(fill="x", ipady=5, padx=8)
+        entry.insert(0, str(current_val) if current_val else "")
+        return entry
+
+    edit_name = make_edit_field(card_body, "FULL NAME", emp_info.get("emp_name", ""))
+    edit_phone = make_edit_field(card_body, "CONTACT NUMBER", emp_info.get("phone_no", ""))
+    edit_blood = make_edit_field(card_body, "BLOOD GROUP", emp_info.get("blood_group", ""))
+    edit_address = make_edit_field(card_body, "RESIDENTIAL ADDRESS", emp_info.get("address", ""))
+
+    photo_sec = Frame(card_body, bg="#131B2C", highlightthickness=1, highlightbackground="#1E293B")
+    photo_sec.pack(fill="x", padx=20, pady=(10, 8))
+
+    photo_status_lbl = Label(photo_sec, text="Using current registered face profile", font=("Segoe UI", 9), fg="#94A3B8", bg="#131B2C")
+    photo_status_lbl.pack(pady=(6, 4))
+
+    def upload_photo_from_folder():
+        file_path = filedialog.askopenfilename(
+            title="Select Passport Size Photo",
+            filetypes=[("Image Files", "*.jpg *.jpeg *.JPG *.JPEG *.png *.PNG")],
+            parent=edit_win
+        )
+        if not file_path: return
+
+        try:
+            pil_img = Image.open(file_path)
+            pil_img = ImageOps.exif_transpose(pil_img)
+            pil_img = pil_img.resize((300, 350))
+
+            save_path = f"assets/employees/{emp_id_val}.jpg"
+            pil_img.save(save_path)
+
+            img_cv = cv2.imread(save_path)
+            rgb_frame = cv2.cvtColor(img_cv, cv2.COLOR_BGR2RGB)
+            encodings = face_recognition.face_encodings(rgb_frame)
+
+            if len(encodings) == 0:
+                messagebox.showerror("Biometric Error", "No face detected in the selected image.", parent=edit_win)
+                return
+            elif len(encodings) > 1:
+                messagebox.showerror("Biometric Error", "Multiple faces detected. Upload single portrait.", parent=edit_win)
+                return
+
+            new_photo_state["path"] = save_path
+            new_photo_state["encoding"] = json.dumps(encodings[0].tolist())
+            photo_status_lbl.config(text="✅ Photo Uploaded & Extracted!", fg="#10B981")
+        except Exception as err:
+            messagebox.showerror("Error", f"Failed to process image: {err}", parent=edit_win)
+
+    Button(photo_sec, text="📁 UPLOAD FROM FOLDER", font=("Segoe UI", 8, "bold"), bg="#00F0FF", fg="#0B0E14", bd=0, cursor="hand2", pady=5, command=upload_photo_from_folder).pack(fill="x", padx=15, pady=(0, 8))
+
+    def save_profile_updates():
+        u_name = edit_name.get().strip()
+        u_phone = edit_phone.get().strip()
+        u_blood = edit_blood.get().strip()
+        u_addr = edit_address.get().strip()
+
+        if not u_name:
+            messagebox.showerror("Validation Error", "Full Name cannot be blank.", parent=edit_win)
+            return
+
+        conn_db = get_db_connection()
+        if not conn_db: return
+
+        try:
+            with conn_db.cursor() as cursor:
+                if new_photo_state["path"] and new_photo_state["encoding"]:
+                    query = "UPDATE employees SET emp_name = %s, phone_no = %s, blood_group = %s, address = %s, photo_path = %s, face_encoding = %s WHERE emp_id = %s"
+                    values = (u_name, u_phone, u_blood, u_addr, new_photo_state["path"], new_photo_state["encoding"], emp_id_val)
+                else:
+                    query = "UPDATE employees SET emp_name = %s, phone_no = %s, blood_group = %s, address = %s WHERE emp_id = %s"
+                    values = (u_name, u_phone, u_blood, u_addr, emp_id_val)
+                cursor.execute(query, values)
+                conn_db.commit()
+
+            messagebox.showinfo("Success", "Employee details updated successfully.", parent=edit_win)
+            edit_win.destroy()
+            load_personnel_table(active_selected_date_str, search_var.get().strip())
+        except Exception as err:
+            conn_db.rollback()
+            messagebox.showerror("Database Error", f"Update failed: {err}", parent=edit_win)
+        finally:
+            conn_db.close()
+
+    Button(card_body, text="SAVE UPDATES →", font=("Segoe UI", 9, "bold"), bg="#00F0FF", fg="#0B0E14", bd=0, cursor="hand2", pady=7, command=save_profile_updates).pack(fill="x", padx=20, pady=(4, 12))
 
 
 # ============================================================
@@ -153,28 +310,21 @@ def confirm_logout():
 
     Label(box, text="⏻", font=("Segoe UI", 26, "bold"), fg="#EF4444", bg="#111622").pack(pady=(18, 0))
     Label(box, text="CONFIRM LOGOUT", font=("Consolas", 11, "bold"), fg="#EF4444", bg="#111622").pack()
-    Label(box, text="Terminate Administrator session?", font=("Segoe UI", 9), fg="#94A3B8", bg="#111622").pack(
-        pady=(6, 16))
-
-    btn_frame = Frame(box, bg="#111622")
-    btn_frame.pack(fill="x", padx=30)
+    Label(box, text="Terminate Administrator session?", font=("Segoe UI", 9), fg="#94A3B8", bg="#111622").pack(pady=(6, 16))
 
     def action_yes():
         confirm_win.destroy()
         root.destroy()
         subprocess.Popen([sys.executable, "admin_login.py"])
 
-    Button(btn_frame, text="YES, LOGOUT", font=("Segoe UI", 9, "bold"), bg="#EF4444", fg="#FFFFFF",
-           bd=0, cursor="hand2", padx=14, pady=6, command=action_yes).pack(side=LEFT, expand=True, fill="x",
-                                                                           padx=(0, 6))
-
-    Button(btn_frame, text="CANCEL", font=("Segoe UI", 9, "bold"), bg="#1E293B", fg="#94A3B8",
-           bd=0, cursor="hand2", padx=14, pady=6, command=confirm_win.destroy).pack(side=RIGHT, expand=True, fill="x",
-                                                                                    padx=(6, 0))
+    btn_frame = Frame(box, bg="#111622")
+    btn_frame.pack(fill="x", padx=30)
+    Button(btn_frame, text="YES, LOGOUT", font=("Segoe UI", 9, "bold"), bg="#EF4444", fg="#FFFFFF", bd=0, cursor="hand2", padx=14, pady=6, command=action_yes).pack(side=LEFT, expand=True, fill="x", padx=(0, 6))
+    Button(btn_frame, text="CANCEL", font=("Segoe UI", 9, "bold"), bg="#1E293B", fg="#94A3B8", bd=0, cursor="hand2", padx=14, pady=6, command=confirm_win.destroy).pack(side=RIGHT, expand=True, fill="x", padx=(6, 0))
 
 
 # ============================================================
-# BACKGROUND SETUP
+# BACKGROUND SETUP & TOP NAVBAR
 # ============================================================
 
 bg_path = r"C:\Users\arthc\Pictures\attendance.jpg"
@@ -193,164 +343,161 @@ canvas = Canvas(root, width=screen_width, height=screen_height, highlightthickne
 canvas.pack(fill=BOTH, expand=True)
 canvas.create_image(0, 0, image=Display_Bg, anchor="nw")
 
-# ============================================================
-# TOP NAVBAR
-# ============================================================
-
 canvas.create_text(60, 58, text="⬡", font=("Segoe UI", 24, "bold"), fill="#00F0FF", anchor="w")
-canvas.create_text(95, 58, text="POLY-VISION ADMIN", font=("Segoe UI", 16, "bold"), fill="#FFFFFF", anchor="w")
-canvas.create_text(300, 59, text=f"|  Admin: {admin_data.get('admin_name')}  •  Dept: {admin_dept}",
-                   font=("Segoe UI", 11), fill="#64748B", anchor="w")
+canvas.create_text(95, 58, text="AI SMART ATTENDANCE SYSTEM USING FACE RECOGNITION", font=("Segoe UI", 16, "bold"), fill="#FFFFFF", anchor="w")
+canvas.create_text(240, 59, text=f"|  Admin Dashboard : {admin_data.get('admin_name', 'Admin')}", font=("Segoe UI", 11), fill="#64748B", anchor="w")
 
-clock_text_id = canvas.create_text(screen_width - 220, 58, text="", font=("Consolas", 12, "bold"), fill="#00F0FF",
-                                   anchor="e")
-
+clock_text_id = canvas.create_text(screen_width - 220, 58, text="", font=("Consolas", 12, "bold"), fill="#00F0FF", anchor="e")
 
 def update_clock():
     canvas.itemconfig(clock_text_id, text=time.strftime("%I:%M:%S %p  •  %d %b %Y"))
     root.after(1000, update_clock)
 
-
 update_clock()
 
-logout_btn = Button(root, text="LOGOUT ⏻", font=("Consolas", 9, "bold"), bg="#1E293B", fg="#EF4444",
-                    bd=0, highlightthickness=1, highlightbackground="#334155", padx=16, pady=6, cursor="hand2",
-                    command=confirm_logout)
-logout_btn.place(x=screen_width - 170, y=43)
+Button(root, text="LOGOUT ⏻", font=("Consolas", 9, "bold"), bg="#1E293B", fg="#EF4444", bd=0, highlightthickness=1, highlightbackground="#334155", padx=16, pady=6, cursor="hand2", command=confirm_logout).place(x=screen_width - 170, y=43)
+
 
 # ============================================================
-# ADMIN METRICS BAR
+# RIGHT PANEL: ADMIN ID CARD
 # ============================================================
 
-metric_y = int(screen_height * 0.14)
-metric_w = (screen_width - 120) // 3
-metric_h = 92
+id_card_w = 360
+id_card_h = 580
+id_card_x = screen_width - id_card_w - 40
+id_card_y = int(screen_height * 0.16)
+
+id_card = Frame(root, bg="#0F1420", highlightthickness=2, highlightbackground="#00F0FF")
+id_card.place(x=id_card_x, y=id_card_y, width=id_card_w, height=id_card_h)
+
+card_top = Frame(id_card, bg="#0F1420")
+card_top.pack(fill="x", pady=(24, 6))
+
+Label(card_top, text="POLY-VISION ADMIN COMMAND ID", font=("Consolas", 10, "bold"), fg="#00F0FF", bg="#0F1420").pack()
+Label(card_top, text="SUPERUSER VERIFIED ACCESS PASS", font=("Segoe UI", 8), fg="#64748B", bg="#0F1420").pack()
+
+photo_frame = Frame(id_card, bg="#00F0FF", padx=2, pady=2)
+photo_frame.pack(pady=(6, 8))
+
+admin_photo_path = admin_data.get("photo_path", "")
+default_admin_img = Image.new("RGB", (105, 120), (20, 28, 44))
+if admin_photo_path and os.path.exists(admin_photo_path):
+    try:
+        loaded_admin_img = Image.open(admin_photo_path)
+        loaded_admin_img = ImageOps.exif_transpose(loaded_admin_img).resize((105, 120))
+    except Exception:
+        loaded_admin_img = default_admin_img
+else:
+    loaded_admin_img = default_admin_img
+
+admin_profile_tk = ImageTk.PhotoImage(loaded_admin_img)
+admin_img_lbl = Label(photo_frame, image=admin_profile_tk, bd=0)
+admin_img_lbl.image = admin_profile_tk
+admin_img_lbl.pack()
+
+Label(id_card, text=admin_data.get("admin_name", "Admin").upper(), font=("Segoe UI", 12, "bold"), fg="#FFFFFF", bg="#0F1420").pack()
+Label(id_card, text=f"Domain: {admin_dept}", font=("Segoe UI", 8, "bold"), fg="#38BDF8", bg="#0F1420").pack(pady=(1, 8))
+
+admin_details_frame = Frame(id_card, bg="#131B2C", highlightthickness=1, highlightbackground="#1E293B")
+admin_details_frame.pack(fill="x", padx=16, pady=(0, 14))
+
+def add_admin_id_row(parent, label, value):
+    row = Frame(parent, bg="#131B2C")
+    row.pack(fill="x", padx=10, pady=4)
+    Label(row, text=label, font=("Consolas", 8, "bold"), fg="#64748B", bg="#131B2C", width=11, anchor="w").pack(side=LEFT)
+    Label(row, text=f":  {value}", font=("Segoe UI", 8, "bold"), fg="#E2E8F0", bg="#131B2C", anchor="w").pack(side=LEFT)
+
+add_admin_id_row(admin_details_frame, "ADMIN ID", f"#{admin_data.get('admin_id', '1001')}")
+add_admin_id_row(admin_details_frame, "ROLE", "Superuser / Control")
+add_admin_id_row(admin_details_frame, "DEPARTMENT", admin_dept)
+add_admin_id_row(admin_details_frame, "PHONE", admin_data.get("phone_no", "9876543210"))
+add_admin_id_row(admin_details_frame, "EMAIL", admin_data.get("email_id", "admin@system.com"))
+add_admin_id_row(admin_details_frame, "SECURITY", "Level-5 Encrypted")
+
+Label(id_card, text="SYSTEM AUTHORIZED COMMANDER", font=("Consolas", 8), fg="#10B981", bg="#0F1420").pack(pady=(4, 0))
 
 
-def make_metric(x, title, value, subtext, val_color="#FFFFFF"):
+# ============================================================
+# METRICS BAR & WORKSPACE SETUP
+# ============================================================
+
+metric_y = int(screen_height * 0.16)
+left_x = 40
+left_w = id_card_x - left_x - 30
+metric_w = (left_w - 30) // 3
+metric_h = 105
+
+def make_metric(x, y, title, value, subtext, val_color="#FFFFFF"):
     card = Frame(root, bg="#111622", highlightthickness=1, highlightbackground="#1E293B")
-    card.place(x=x, y=metric_y, width=metric_w, height=metric_h)
-    Label(card, text=title, font=("Consolas", 8, "bold"), fg="#64748B", bg="#111622").pack(anchor="w", padx=18,
-                                                                                           pady=(10, 2))
+    card.place(x=x, y=y, width=metric_w, height=metric_h)
+    Label(card, text=title, font=("Consolas", 8, "bold"), fg="#64748B", bg="#111622").pack(anchor="w", padx=18, pady=(12, 2))
     lbl_val = Label(card, text=value, font=("Segoe UI", 16, "bold"), fg=val_color, bg="#111622")
     lbl_val.pack(anchor="w", padx=18)
     lbl_sub = Label(card, text=subtext, font=("Segoe UI", 8), fg="#94A3B8", bg="#111622")
-    lbl_sub.pack(anchor="w", padx=18, pady=(2, 6))
+    lbl_sub.pack(anchor="w", padx=18, pady=(2, 8))
     return lbl_val, lbl_sub
-
 
 conn = get_db_connection()
 total_dept_students = 0
 if conn:
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*) as cnt FROM employees WHERE department = %s OR %s = 'All'",
-                        (admin_dept, admin_dept))
+            cur.execute("SELECT COUNT(*) as cnt FROM employees WHERE department = %s OR %s = 'All'", (admin_dept, admin_dept))
             total_dept_students = cur.fetchone()["cnt"]
     finally:
         conn.close()
 
-make_metric(50, "DEPARTMENT TOTAL", f"{total_dept_students} EMPLOYEE", f"Assigned Domain: {admin_dept}", "#00F0FF")
-metric_date_title, metric_date_sub = make_metric(50 + metric_w + 10, "INSPECTING DATE", active_selected_date_str,
-                                                 "Click calendar date to switch", "#10B981")
-metric_present_count_lbl, metric_present_sub = make_metric(50 + (metric_w + 10) * 2, "DATE ATTENDANCE RATIO", "--",
-                                                           "Present vs Absent", "#F59E0B")
+make_metric(left_x, metric_y, "DEPARTMENT TOTAL", f"{total_dept_students} EMPLOYEE", f"Assigned Domain: {admin_dept}", "#00F0FF")
+metric_date_title, metric_date_sub = make_metric(left_x + metric_w + 15, metric_y, "INSPECTING DATE", active_selected_date_str, "Click calendar date to switch", "#10B981")
+metric_present_count_lbl, metric_present_sub = make_metric(left_x + (metric_w + 15) * 2, metric_y, "DATE ATTENDANCE RATIO", "--", "Present vs Absent", "#F59E0B")
 
-# ============================================================
-# WORKSPACE SPLIT: CALENDAR (LEFT) & PERSONNEL TABLE (RIGHT)
-# ============================================================
-
-workspace_y = metric_y + metric_h + 14
-workspace_w = screen_width - 100
-workspace_h = screen_height - workspace_y - 45
-
+workspace_y = metric_y + metric_h + 16
+workspace_h = id_card_h - metric_h - 16
 cal_width = 390
-table_width = workspace_w - cal_width - 16
+toggle_width = left_w - cal_width - 16
 
-# --- 1. LEFT PANEL: INTERACTIVE ADMIN CALENDAR ---
+# Left Panel: Calendar
 cal_card = Frame(root, bg="#111622", highlightthickness=1, highlightbackground="#1E293B")
-cal_card.place(x=50, y=workspace_y, width=cal_width, height=workspace_h)
+cal_card.place(x=left_x, y=workspace_y, width=cal_width, height=workspace_h)
 
 cal_top = Frame(cal_card, bg="#0F1420", padx=8, pady=8)
 cal_top.pack(fill="x")
 
 style = ttk.Style()
 style.theme_use("clam")
-
-style.configure(
-    "AdminCal.TCombobox",
-    fieldbackground="#111622",
-    background="#1E293B",
-    foreground="#00F0FF",
-    arrowcolor="#00F0FF",
-    bordercolor="#1E293B",
-    darkcolor="#111622",
-    lightcolor="#111622",
-    selectbackground="#1E293B",
-    selectforeground="#00F0FF",
-    font=("Segoe UI", 9, "bold")
-)
-style.map(
-    "AdminCal.TCombobox",
-    fieldbackground=[("readonly", "#111622")],
-    foreground=[("readonly", "#00F0FF")],
-    background=[("readonly", "#1E293B")]
-)
-
+style.configure("DarkCal.TCombobox", fieldbackground="#111622", background="#1E293B", foreground="#00F0FF", arrowcolor="#00F0FF", bordercolor="#1E293B", font=("Segoe UI", 9, "bold"))
 
 def on_cal_combo_change(event=None):
-    m_name = selected_month_name.get()
-    m_idx = MONTH_NAMES.index(m_name) + 1
-    y_val = selected_year.get()
-    render_admin_calendar(y_val, m_idx)
-
+    render_admin_calendar(selected_year.get(), MONTH_NAMES.index(selected_month_name.get()) + 1)
 
 def cal_step_prev():
     m_idx = MONTH_NAMES.index(selected_month_name.get()) + 1
     y_val = selected_year.get()
-    if m_idx == 1:
-        m_idx = 12
-        y_val -= 1
-    else:
-        m_idx -= 1
+    if m_idx == 1: m_idx = 12; y_val -= 1
+    else: m_idx -= 1
     selected_year.set(y_val)
     selected_month_name.set(MONTH_NAMES[m_idx - 1])
     render_admin_calendar(y_val, m_idx)
-
 
 def cal_step_next():
     m_idx = MONTH_NAMES.index(selected_month_name.get()) + 1
     y_val = selected_year.get()
-    if m_idx == 12:
-        m_idx = 1
-        y_val += 1
-    else:
-        m_idx += 1
+    if m_idx == 12: m_idx = 1; y_val += 1
+    else: m_idx += 1
     selected_year.set(y_val)
     selected_month_name.set(MONTH_NAMES[m_idx - 1])
     render_admin_calendar(y_val, m_idx)
 
-
-btn_arrow_left = Button(cal_top, text="◀", font=("Segoe UI", 9, "bold"), bg="#1E293B", fg="#00F0FF",
-                        activebackground="#00F0FF", activeforeground="#0B0E14", bd=0, cursor="hand2", padx=7, pady=2,
-                        command=cal_step_prev)
-btn_arrow_left.pack(side=LEFT, padx=(2, 5))
-
-month_combo = ttk.Combobox(cal_top, textvariable=selected_month_name, values=MONTH_NAMES, state="readonly", width=10,
-                           style="AdminCal.TCombobox")
+Button(cal_top, text="◀", font=("Segoe UI", 9, "bold"), bg="#1E293B", fg="#00F0FF", bd=0, cursor="hand2", padx=7, pady=2, command=cal_step_prev).pack(side=LEFT, padx=(2, 6))
+month_combo = ttk.Combobox(cal_top, textvariable=selected_month_name, values=MONTH_NAMES, state="readonly", width=11, style="DarkCal.TCombobox")
 month_combo.pack(side=LEFT, padx=3)
 month_combo.bind("<<ComboboxSelected>>", on_cal_combo_change)
 
-year_combo = ttk.Combobox(cal_top, textvariable=selected_year, values=YEARS_LIST, state="readonly", width=6,
-                          style="AdminCal.TCombobox")
+year_combo = ttk.Combobox(cal_top, textvariable=selected_year, values=YEARS_LIST, state="readonly", width=6, style="DarkCal.TCombobox")
 year_combo.pack(side=LEFT, padx=3)
 year_combo.bind("<<ComboboxSelected>>", on_cal_combo_change)
 
-btn_arrow_right = Button(cal_top, text="▶", font=("Segoe UI", 9, "bold"), bg="#1E293B", fg="#00F0FF",
-                         activebackground="#00F0FF", activeforeground="#0B0E14", bd=0, cursor="hand2", padx=7, pady=2,
-                         command=cal_step_next)
-btn_arrow_right.pack(side=LEFT, padx=(5, 2))
-
+Button(cal_top, text="▶", font=("Segoe UI", 9, "bold"), bg="#1E293B", fg="#00F0FF", bd=0, cursor="hand2", padx=7, pady=2, command=cal_step_next).pack(side=LEFT, padx=(6, 2))
 
 def cal_jump_today():
     today = datetime.now()
@@ -359,262 +506,292 @@ def cal_jump_today():
     select_specific_date(today.strftime("%Y-%m-%d"))
     render_admin_calendar(today.year, today.month)
 
-
-btn_today = Button(cal_top, text="TODAY", font=("Consolas", 8, "bold"), bg="#111622", fg="#38BDF8",
-                   activebackground="#38BDF8", activeforeground="#0B0E14", bd=0, highlightthickness=1,
-                   highlightbackground="#1E293B", cursor="hand2", padx=8, pady=2, command=cal_jump_today)
-btn_today.pack(side=RIGHT, padx=2)
+Button(cal_top, text="TODAY", font=("Consolas", 8, "bold"), bg="#111622", fg="#38BDF8", bd=0, highlightthickness=1, highlightbackground="#1E293B", cursor="hand2", padx=8, pady=2, command=cal_jump_today).pack(side=RIGHT, padx=2)
 
 cal_grid = Frame(cal_card, bg="#111622")
 cal_grid.pack(fill="x", padx=12, pady=(10, 4))
+for col in range(7): cal_grid.grid_columnconfigure(col, weight=1, minsize=48)
 
-for col in range(7):
-    cal_grid.grid_columnconfigure(col, weight=1, minsize=48)
-
-day_headers = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
-for col_idx, d_name in enumerate(day_headers):
-    Label(cal_grid, text=d_name, font=("Consolas", 8, "bold"), fg="#64748B", bg="#111622").grid(row=0, column=col_idx,
-                                                                                                pady=(0, 6),
-                                                                                                sticky="nsew")
+for col_idx, d_name in enumerate(["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]):
+    Label(cal_grid, text=d_name, font=("Consolas", 8, "bold"), fg="#64748B", bg="#111622").grid(row=0, column=col_idx, pady=(0, 6), sticky="nsew")
 
 days_matrix_frame = Frame(cal_grid, bg="#111622")
 days_matrix_frame.grid(row=1, column=0, columnspan=7, sticky="nsew")
-
-for col in range(7):
-    days_matrix_frame.grid_columnconfigure(col, weight=1, minsize=48)
+for col in range(7): days_matrix_frame.grid_columnconfigure(col, weight=1, minsize=48)
 
 cal_footer = Frame(cal_card, bg="#0F1420", padx=12, pady=8)
 cal_footer.pack(side=BOTTOM, fill="x")
+Label(cal_footer, text="● Cyan = Active Date", font=("Segoe UI", 8, "bold"), fg="#00F0FF", bg="#0F1420").pack(side=LEFT)
+Label(cal_footer, text="Double click row to edit", font=("Segoe UI", 7), fg="#64748B", bg="#0F1420").pack(side=RIGHT)
 
-Label(cal_footer, text="● Cyan = Active Date Selected", font=("Segoe UI", 8, "bold"), fg="#00F0FF", bg="#0F1420").pack(
-    side=LEFT)
-Label(cal_footer, text="Click date to inspect roster", font=("Segoe UI", 7), fg="#64748B", bg="#0F1420").pack(
-    side=RIGHT)
 
-# --- 2. RIGHT PANEL: PERSONNEL ATTENDANCE ROSTER ---
-table_card = Frame(root, bg="#111622", highlightthickness=1, highlightbackground="#1E293B")
-table_card.place(x=50 + cal_width + 16, y=workspace_y, width=table_width, height=workspace_h)
+# ============================================================
+# RIGHT TOGGLE AREA (GRAPH <-> TABLE <-> SECURITY LOGS WITH emp_name)
+# ============================================================
 
-# Search & Controls Bar
-control_bar = Frame(table_card, bg="#0F1420", padx=14, pady=8)
-control_bar.pack(fill="x")
+toggle_card = Frame(root, bg="#111622", highlightthickness=1, highlightbackground="#1E293B")
+toggle_card.place(x=left_x + cal_width + 16, y=workspace_y, width=toggle_width, height=workspace_h)
 
-Label(
-    control_bar,
-    text=f"🔍 FILTER EMPLOYEE:",
-    font=("Consolas", 9, "bold"),
-    fg="#00F0FF",
-    bg="#0F1420"
-).pack(side=LEFT, padx=(0, 8))
+toggle_header = Frame(toggle_card, bg="#0F1420", padx=14, pady=8)
+toggle_header.pack(fill="x")
 
+view_title_lbl = Label(toggle_header, text="DEPARTMENT ATTENDANCE TRENDS & ANALYTICS", font=("Segoe UI", 11, "bold"), fg="#FFFFFF", bg="#0F1420")
+view_title_lbl.pack(side=LEFT)
+
+current_view_mode = {"mode": "graph"}
+content_container = Frame(toggle_card, bg="#111622")
+content_container.pack(fill=BOTH, expand=True, padx=16, pady=16)
+
+# 1. Graph View
+graph_sub_frame = Frame(content_container, bg="#111622")
+graph_canvas = Canvas(graph_sub_frame, bg="#0B0E14", highlightthickness=1, highlightbackground="#1E293B")
+graph_canvas.pack(fill=BOTH, expand=True)
+
+# 2. History Table View
+table_sub_frame = Frame(content_container, bg="#111622")
+control_bar = Frame(table_sub_frame, bg="#111622", pady=4)
+control_bar.pack(fill="x", pady=(0, 8))
+
+Label(control_bar, text="🔍 FILTER:", font=("Consolas", 9, "bold"), fg="#00F0FF", bg="#111622").pack(side=LEFT, padx=(0, 6))
 search_entry_box = Frame(control_bar, bg="#1E293B", padx=1, pady=1)
 search_entry_box.pack(side=LEFT, padx=4)
 
 search_var = StringVar()
-search_entry = Entry(
-    search_entry_box,
-    textvariable=search_var,
-    font=("Segoe UI", 9),
-    bg="#111622",
-    fg="#FFFFFF",
-    insertbackground="#00F0FF",
-    bd=0,
-    width=24
-)
+search_entry = Entry(search_entry_box, textvariable=search_var, font=("Segoe UI", 9), bg="#111622", fg="#FFFFFF", insertbackground="#00F0FF", bd=0, width=22)
 search_entry.pack(ipady=4, padx=6)
-
 
 def execute_search(event=None):
     load_personnel_table(active_selected_date_str, search_var.get().strip())
-
 
 def reset_search():
     search_var.set("")
     load_personnel_table(active_selected_date_str, "")
 
-
 search_entry.bind("<Return>", execute_search)
+Button(control_bar, text="SEARCH", font=("Segoe UI", 8, "bold"), bg="#00F0FF", fg="#0B0E14", bd=0, cursor="hand2", padx=10, pady=4, command=execute_search).pack(side=LEFT, padx=4)
+Button(control_bar, text="CLEAR", font=("Segoe UI", 8, "bold"), bg="#1E293B", fg="#94A3B8", bd=0, cursor="hand2", padx=8, pady=4, command=reset_search).pack(side=LEFT, padx=2)
 
-Button(control_bar, text="SEARCH", font=("Segoe UI", 8, "bold"), bg="#00F0FF", fg="#0B0E14",
-       bd=0, cursor="hand2", padx=12, pady=4, command=execute_search).pack(side=LEFT, padx=4)
-
-Button(control_bar, text="CLEAR", font=("Segoe UI", 8, "bold"), bg="#1E293B", fg="#94A3B8",
-       bd=0, cursor="hand2", padx=10, pady=4, command=reset_search).pack(side=LEFT, padx=2)
-
-table_status_title = Label(
-    control_bar,
-    text=f"ROSTER FOR: {active_selected_date_str}",
-    font=("Consolas", 10, "bold"),
-    fg="#10B981",
-    bg="#0F1420"
-)
+table_status_title = Label(control_bar, text="", font=("Consolas", 9, "bold"), fg="#10B981", bg="#111622")
 table_status_title.pack(side=RIGHT, padx=4)
 
-# Setup Treeview Table
-style.configure(
-    "AdminTree.Treeview",
-    background="#0B0E14",
-    foreground="#E2E8F0",
-    fieldbackground="#0B0E14",
-    rowheight=30,
-    font=("Segoe UI", 9)
-)
-style.configure(
-    "AdminTree.Treeview.Heading",
-    background="#1E293B",
-    foreground="#00F0FF",
-    font=("Consolas", 9, "bold"),
-    relief="flat"
-)
-style.map("AdminTree.Treeview", background=[("selected", "#1E293B")])
+style.configure("AdminTree.Treeview", background="#0B0E14", foreground="#E2E8F0", fieldbackground="#0B0E14", rowheight=28, font=("Segoe UI", 9))
+style.configure("AdminTree.Treeview.Heading", background="#1E293B", foreground="#00F0FF", font=("Consolas", 9, "bold"), relief="flat")
 
 columns = ("emp_id", "emp_name", "phone_no", "dept", "time", "status")
-tree = ttk.Treeview(table_card, columns=columns, show="headings", style="AdminTree.Treeview")
+tree = ttk.Treeview(table_sub_frame, columns=columns, show="headings", style="AdminTree.Treeview", height=12)
+for col in columns: tree.heading(col, text=col.replace("_", " ").upper())
 
-tree.heading("emp_id", text="EMP ID")
-tree.heading("emp_name", text="EMPLOYEE NAME")
-tree.heading("phone_no", text="CONTACT NUMBER")
-tree.heading("dept", text="DEPARTMENT")
-tree.heading("time", text="TIMESTAMP")
-tree.heading("status", text="STATUS")
+tree.column("emp_id", width=70, anchor="center")
+tree.column("emp_name", width=150, anchor="w")
+tree.column("phone_no", width=120, anchor="center")
+tree.column("dept", width=130, anchor="w")
+tree.column("time", width=100, anchor="center")
+tree.column("status", width=90, anchor="center")
 
-tree.column("emp_id", width=80, anchor="center")
-tree.column("emp_name", width=170, anchor="w")
-tree.column("phone_no", width=130, anchor="center")
-tree.column("dept", width=140, anchor="w")
-tree.column("time", width=110, anchor="center")
-tree.column("status", width=95, anchor="center")
-
-scrollbar = ttk.Scrollbar(table_card, orient=VERTICAL, command=tree.yview)
+scrollbar = ttk.Scrollbar(table_sub_frame, orient=VERTICAL, command=tree.yview)
 tree.configure(yscrollcommand=scrollbar.set)
-scrollbar.pack(side=RIGHT, fill=Y, pady=(6, 6))
-tree.pack(fill=BOTH, expand=True, padx=(10, 0), pady=(6, 6))
-
-# Tag configurations for Present / Absent highlights
+scrollbar.pack(side=RIGHT, fill=Y, pady=(4, 4))
+tree.pack(fill=BOTH, expand=True, pady=(4, 4))
 tree.tag_configure("present_tag", foreground="#34D399")
 tree.tag_configure("absent_tag", foreground="#F87171")
+tree.bind("<Double-1>", lambda e: open_admin_edit_employee(tree.item(tree.focus(), "values")[0].replace("#", "")) if tree.focus() else None)
+
+
+# 3. Security Spoof Logs View (🛡️ WITH EMPLOYEE NAME COLUMN)
+security_sub_frame = Frame(content_container, bg="#111622")
+sec_control_bar = Frame(security_sub_frame, bg="#111622", pady=4)
+sec_control_bar.pack(fill="x", pady=(0, 8))
+
+Label(sec_control_bar, text="🛡️ BLOCKED SPOOF ATTEMPTS & THREAT AUDIT", font=("Consolas", 9, "bold"), fg="#EF4444", bg="#111622").pack(side=LEFT)
+
+def refresh_security_logs():
+    for item in sec_tree.get_children(): sec_tree.delete(item)
+    logs = fetch_security_spoof_logs()
+    if logs:
+        for l in logs:
+            sec_tree.insert("", "end", values=(
+                f"#{l['log_id']}",
+                l['attempt_time'],
+                l.get('emp_name', 'Unknown / Intruder'),
+                l['threat_type'],
+                l['screenshot_path']
+            ))
+    else:
+        sec_tree.insert("", "end", values=("-", "No Security Threats Logged Yet", "-", "-", "-"))
+
+Button(sec_control_bar, text="🔄 REFRESH LOGS", font=("Segoe UI", 8, "bold"), bg="#1E293B", fg="#00F0FF", bd=0, cursor="hand2", padx=10, pady=4, command=refresh_security_logs).pack(side=RIGHT, padx=4)
+
+sec_columns = ("log_id", "attempt_time", "emp_name", "threat_type", "screenshot_path")
+sec_tree = ttk.Treeview(security_sub_frame, columns=sec_columns, show="headings", style="AdminTree.Treeview", height=12)
+for col in sec_columns: sec_tree.heading(col, text=col.replace("_", " ").upper())
+
+sec_tree.column("log_id", width=60, anchor="center")
+sec_tree.column("attempt_time", width=140, anchor="center")
+sec_tree.column("emp_name", width=150, anchor="w")
+sec_tree.column("threat_type", width=160, anchor="w")
+sec_tree.column("screenshot_path", width=190, anchor="w")
+
+sec_scrollbar = ttk.Scrollbar(security_sub_frame, orient=VERTICAL, command=sec_tree.yview)
+sec_tree.configure(yscrollcommand=sec_scrollbar.set)
+sec_scrollbar.pack(side=RIGHT, fill=Y, pady=(4, 4))
+sec_tree.pack(fill=BOTH, expand=True, pady=(4, 4))
+
+def view_spoof_screenshot(event):
+    selected_item = sec_tree.focus()
+    if not selected_item: return
+    row_values = sec_tree.item(selected_item, "values")
+    if row_values and len(row_values) > 4 and row_values[4] and os.path.exists(row_values[4]):
+        try:
+            img_win = Toplevel(root)
+            img_win.title(f"Spoof Evidence - Log {row_values[0]}")
+            img_win.config(bg="#0B0E14")
+            pil_img = Image.open(row_values[4])
+            img_tk = ImageTk.PhotoImage(pil_img)
+            lbl = Label(img_win, image=img_tk, bg="#0B0E14")
+            lbl.image = img_tk
+            lbl.pack(padx=10, pady=10)
+            Label(img_win, text=f"Target Identity: {row_values[2]} | Threat: {row_values[3]}", font=("Consolas", 9, "bold"), fg="#EF4444", bg="#0B0E14").pack(pady=(0, 10))
+        except Exception as e:
+            messagebox.showerror("Error", f"Could not load image: {e}")
+
+sec_tree.bind("<Double-1>", view_spoof_screenshot)
+
+
+# --- 3-Way Toggle Switcher Logic ---
+def toggle_view_mode():
+    if current_view_mode["mode"] == "graph":
+        current_view_mode["mode"] = "history"
+        graph_sub_frame.pack_forget()
+        security_sub_frame.pack_forget()
+        table_sub_frame.pack(fill=BOTH, expand=True)
+        view_title_lbl.config(text=f"ROSTER TABLE : {active_selected_date_str}")
+        switch_btn.config(text="🛡️ SECURITY LOGS")
+    elif current_view_mode["mode"] == "history":
+        current_view_mode["mode"] = "security"
+        table_sub_frame.pack_forget()
+        graph_sub_frame.pack_forget()
+        security_sub_frame.pack(fill=BOTH, expand=True)
+        view_title_lbl.config(text="SECURITY AUDIT & SPOOF LOGS VIEWER")
+        switch_btn.config(text="📊 VIEW GRAPH")
+        refresh_security_logs()
+    else:
+        current_view_mode["mode"] = "graph"
+        table_sub_frame.pack_forget()
+        security_sub_frame.pack_forget()
+        graph_sub_frame.pack(fill=BOTH, expand=True)
+        view_title_lbl.config(text="DEPARTMENT ATTENDANCE TRENDS & ANALYTICS")
+        switch_btn.config(text="📋 SHOW HISTORY")
+
+switch_btn = Button(toggle_header, text="📋 SHOW HISTORY", font=("Consolas", 9, "bold"), bg="#1E293B", fg="#00F0FF", activebackground="#00F0FF", activeforeground="#0B0E14", bd=0, cursor="hand2", padx=12, pady=5, command=toggle_view_mode)
+switch_btn.pack(side=RIGHT)
+
+graph_sub_frame.pack(fill=BOTH, expand=True)
 
 
 # ============================================================
-# INTERACTION & CALENDAR RENDERING LOGIC
+# RENDERING FUNCTIONS
 # ============================================================
+
+def draw_visual_graph(present_count, absent_count, total_count):
+    graph_canvas.delete("all")
+    c_width, c_height = graph_canvas.winfo_width(), graph_canvas.winfo_height()
+    if c_width < 50: c_width = 450
+    if c_height < 50: c_height = 250
+
+    for i in range(1, 5):
+        y_pos = int(c_height * i / 5)
+        graph_canvas.create_line(40, y_pos, c_width - 20, y_pos, fill="#1E293B", dash=(2, 2))
+
+    graph_canvas.create_line(40, c_height - 35, c_width - 20, c_height - 35, fill="#64748B", width=2)
+    graph_canvas.create_line(40, 25, 40, c_height - 35, fill="#64748B", width=2)
+
+    categories, values, colors = ["Present", "Absent", "Total Staff"], [present_count, absent_count, total_count], ["#10B981", "#EF4444", "#38BDF8"]
+    chart_max = max(total_count, 10) * 1.25
+    bar_width = 50
+    spacing = (c_width - 80 - (len(categories) * bar_width)) // (len(categories) + 1)
+
+    for idx, (cat, val, col) in enumerate(zip(categories, values, colors)):
+        x1 = 40 + spacing + idx * (bar_width + spacing)
+        x2 = x1 + bar_width
+        bar_h = int((val / chart_max) * (c_height - 75))
+        y1, y2 = (c_height - 35) - bar_h, c_height - 35
+        graph_canvas.create_rectangle(x1, y1, x2, y2, fill=col, outline="")
+        graph_canvas.create_text((x1 + x2) // 2, y1 - 12, text=str(val), font=("Consolas", 10, "bold"), fill=col)
+        graph_canvas.create_text((x1 + x2) // 2, c_height - 20, text=cat, font=("Segoe UI", 9), fill="#94A3B8")
 
 def select_specific_date(target_date_str):
     global active_selected_date_str
     active_selected_date_str = target_date_str
     metric_date_title.config(text=active_selected_date_str)
-    table_status_title.config(text=f"ROSTER FOR: {active_selected_date_str}")
-
-    # Reload Table for this selected date
+    table_status_title.config(text=f"Date: {active_selected_date_str}")
+    if current_view_mode["mode"] == "history":
+        view_title_lbl.config(text=f"ROSTER TABLE : {active_selected_date_str}")
     load_personnel_table(active_selected_date_str, search_var.get().strip())
-
-    # Refresh calendar cells highlight
-    m_idx = MONTH_NAMES.index(selected_month_name.get()) + 1
-    render_admin_calendar(selected_year.get(), m_idx)
-
+    render_admin_calendar(selected_year.get(), MONTH_NAMES.index(selected_month_name.get()) + 1)
 
 def render_admin_calendar(target_year, target_month):
-    for widget in days_matrix_frame.winfo_children():
-        widget.destroy()
-
+    for widget in days_matrix_frame.winfo_children(): widget.destroy()
     month_matrix = calendar.monthcalendar(target_year, target_month)
 
     for r_idx, week in enumerate(month_matrix):
         for c_idx, day_num in enumerate(week):
             if day_num == 0:
-                empty_lbl = Label(days_matrix_frame, text="", bg="#111622", width=4, height=1)
-                empty_lbl.grid(row=r_idx, column=c_idx, padx=2, pady=2)
+                Label(days_matrix_frame, text="", bg="#111622", width=4, height=1).grid(row=r_idx, column=c_idx, padx=2, pady=2)
             else:
                 date_str = f"{target_year}-{target_month:02d}-{day_num:02d}"
                 is_selected = (date_str == active_selected_date_str)
                 is_sunday = (c_idx == 6)
 
-                if is_selected:
-                    cell_bg = "#111E2E"
-                    cell_fg = "#00F0FF"
-                    border_col = "#00F0FF"
-                else:
-                    cell_bg = "#0B0E14"
-                    cell_fg = "#475569" if is_sunday else "#94A3B8"
-                    border_col = "#1E293B"
-
-                day_box = Frame(
-                    days_matrix_frame,
-                    bg=cell_bg,
-                    highlightthickness=1,
-                    highlightbackground=border_col,
-                    width=42,
-                    height=28,
-                    cursor="hand2"
-                )
+                cell_bg, cell_fg, border_col = ("#111E2E", "#00F0FF", "#00F0FF") if is_selected else ("#0B0E14", ("#475569" if is_sunday else "#94A3B8"), "#1E293B")
+                day_box = Frame(days_matrix_frame, bg=cell_bg, highlightthickness=1, highlightbackground=border_col, width=42, height=28, cursor="hand2")
                 day_box.grid_propagate(False)
                 day_box.grid(row=r_idx, column=c_idx, padx=2, pady=2)
 
-                lbl = Label(
-                    day_box,
-                    text=str(day_num),
-                    font=("Consolas", 9, "bold"),
-                    bg=cell_bg,
-                    fg=cell_fg,
-                    cursor="hand2"
-                )
+                lbl = Label(day_box, text=str(day_num), font=("Consolas", 9, "bold"), bg=cell_bg, fg=cell_fg, cursor="hand2")
                 lbl.place(relx=0.5, rely=0.5, anchor="center")
 
-                def make_click_handler(d=date_str):
-                    return lambda e: select_specific_date(d)
-
+                def make_click_handler(d=date_str): return lambda e: select_specific_date(d)
                 day_box.bind("<Button-1>", make_click_handler())
                 lbl.bind("<Button-1>", make_click_handler())
 
-
 def load_personnel_table(target_date_str, query=""):
-    for item in tree.get_children():
-        tree.delete(item)
-
+    for item in tree.get_children(): tree.delete(item)
     records = fetch_attendance_by_date(target_date_str, query)
 
-    present_count = 0
-    total_count = len(records)
-
+    present_count, total_count = 0, len(records)
     if records:
         for r in records:
             status_val = r["status"].upper()
             tag_name = "present_tag" if status_val == "PRESENT" else "absent_tag"
-
-            if status_val == "PRESENT":
-                present_count += 1
-
-            tree.insert("", "end", values=(
-                f"#{r['emp_id']}",
-                r['emp_name'],
-                r['phone_no'],
-                r['department'],
-                r['time'],
-                status_val
-            ), tags=(tag_name,))
+            if status_val == "PRESENT": present_count += 1
+            tree.insert("", "end", values=(f"#{r['emp_id']}", r['emp_name'], r['phone_no'], r['department'], r['time'], status_val), tags=(tag_name,))
     else:
         tree.insert("", "end", values=("-", "No Personnel Found Matching Criteria", "-", "-", "-", "-"))
 
-    # Update metric ratio
+    absent_count = total_count - present_count
     rate_str = f"{(present_count / total_count * 100):.1f}%" if total_count > 0 else "0.0%"
     metric_present_count_lbl.config(text=f"{present_count} / {total_count} Present ({rate_str})")
-    metric_present_sub.config(text=f"Total: {total_count} | Absent: {total_count - present_count}")
+    metric_present_sub.config(text=f"Total: {total_count} | Absent: {absent_count}")
+    root.after(100, lambda: draw_visual_graph(present_count, absent_count, total_count))
 
-
-# Initialize Default View
 render_admin_calendar(selected_year.get(), MONTH_NAMES.index(selected_month_name.get()) + 1)
 load_personnel_table(active_selected_date_str)
 
+canvas.create_text(screen_width // 2, screen_height - 20, text="ADMIN COMMAND CONSOLE  •  SECURITY THREAT AUDIT VIEWER WITH EMPLOYEE TAG  •  VERIFIED", font=("Consolas", 9), fill="#475569")
+
 # ============================================================
-# FOOTER
+# VOICE COMMAND INTEGRATION
 # ============================================================
 
-canvas.create_text(
-    screen_width // 2,
-    screen_height - 20,
-    text="ADMIN COMMAND CONSOLE  •  DEPARTMENTAL DATE-WISE ROSTER INSPECTOR  •  BIOMETRIC AUDIT VERIFIED",
-    font=("Consolas", 9),
-    fill="#475569"
-)
+def setup_dashboard_voice():
+    actions = {
+        "history": lambda: (speak("Showing history table"), toggle_view_mode() if current_view_mode["mode"] != "history" else None),
+        "graph": lambda: (speak("Showing analytics graph"), toggle_view_mode() if current_view_mode["mode"] != "graph" else None),
+        "security": lambda: (speak("Showing security logs"), toggle_view_mode() if current_view_mode["mode"] != "security" else None),
+        "logout": lambda: (speak("Initiating logout"), confirm_logout())
+    }
+    VoiceCommander(root, actions)
+
+setup_dashboard_voice()
 
 root.mainloop()
