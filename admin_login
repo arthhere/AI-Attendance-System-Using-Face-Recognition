@@ -21,10 +21,10 @@ screen_height = root.winfo_screenheight()
 def get_db_connection():
     try:
         conn = pymysql.connect(
-            host="-----------", #your host 
-            user="-------------",#your user
-            password="-----------------",  # <-- Apna MySQL password dalein
-            database="-------------",       # <-- Apna database name dalein
+            host="localhost",
+            user="root",
+            password="",  # <-- Apna MySQL password dalein
+            database="ai_smart_attendance_system",       # <-- Apna database name dalein
             cursorclass=pymysql.cursors.DictCursor
         )
         return conn
@@ -75,7 +75,6 @@ canvas.create_image(0, 0, image=Display_Bg, anchor="nw")
 # TOP NAVBAR
 # ============================================================
 
-# Hexagonal Branding
 canvas.create_text(
     60, 58,
     text="⬡",
@@ -91,14 +90,6 @@ canvas.create_text(
     fill="#FFFFFF",
     anchor="w"
 )
-
-#canvas.create_text(
-#    240, 59,
-#    text="|  Super Administrator Security Gateway",
-#    font=("Segoe UI", 11),
-#    fill="#64748B",
-#    anchor="w"
-#)
 
 # Live Clock
 clock_text_id = canvas.create_text(
@@ -157,7 +148,7 @@ lbl_title.pack()
 
 lbl_subtitle = Label(
     card_frame,
-    text="Authenticate with elevated credentials to inspect rosters",
+    text="Authenticate with Admin ID, Username or Email",
     font=("Segoe UI", 10),
     fg="#94A3B8",
     bg="#111622"
@@ -168,10 +159,10 @@ lbl_subtitle.pack(pady=(4, 25))
 # INPUT FIELDS (DARK THEMING)
 # ============================================================
 
-# 1. ADMIN USERNAME
+# 1. ADMIN USERNAME / ID / EMAIL
 user_lbl = Label(
     card_frame,
-    text="ADMIN USERNAME",
+    text="ADMIN ID / USERNAME / EMAIL",
     font=("Consolas", 9, "bold"),
     fg="#94A3B8",
     bg="#111622"
@@ -190,18 +181,18 @@ user_entry = Entry(
     insertbackground="#00F0FF"
 )
 user_entry.pack(fill="x", ipady=8, padx=10)
-user_entry.insert(0, "Enter admin username")
+user_entry.insert(0, "Enter ID, Username or Email")
 
 def user_focus_in(event):
     user_container.config(bg="#00F0FF")
-    if user_entry.get() == "Enter admin username":
+    if user_entry.get() == "Enter ID, Username or Email":
         user_entry.delete(0, END)
         user_entry.config(fg="#FFFFFF")
 
 def user_focus_out(event):
     user_container.config(bg="#1E293B")
     if user_entry.get().strip() == "":
-        user_entry.insert(0, "Enter admin username")
+        user_entry.insert(0, "Enter ID, Username or Email")
         user_entry.config(fg="#64748B")
 
 user_entry.bind("<FocusIn>", user_focus_in)
@@ -266,8 +257,8 @@ def perform_login():
 
     status_lbl.config(text="")
 
-    if entered_user in ("", "e.g. 1001 or admin@company.com") or entered_pass in ("", "Enter Your Password"):
-        status_lbl.config(text="⚠ Please enter both Admin ID/Email and Password!", fg="#F59E0B")
+    if entered_user in ("", "Enter ID, Username or Email") or entered_pass in ("", "Enter Password"):
+        status_lbl.config(text="⚠ Please enter credentials!", fg="#F59E0B")
         return
 
     conn = get_db_connection()
@@ -277,13 +268,13 @@ def perform_login():
 
     try:
         with conn.cursor() as cursor:
-            # Query supports login with either admin_id or email_id
+            # Query supports login with admin_id, username, or email matching exact database schema
             query = """
-                SELECT admin_id, admin_name, password, department 
+                SELECT admin_id, username, password, department 
                 FROM admins 
-                WHERE admin_id = %s OR email_id = %s
+                WHERE admin_id = %s OR username = %s OR email = %s
             """
-            cursor.execute(query, (entered_user, entered_user))
+            cursor.execute(query, (entered_user, entered_user, entered_user))
             admin_data = cursor.fetchone()
 
             if not admin_data:
@@ -294,7 +285,7 @@ def perform_login():
             provided_pass = entered_pass.encode("utf-8")
 
             if bcrypt.checkpw(provided_pass, stored_hash):
-                admin_name = admin_data["admin_name"]
+                admin_name = admin_data["username"]
                 admin_id = admin_data["admin_id"]
 
                 messagebox.showinfo("Access Granted", f"Welcome, Administrator {admin_name}!")
@@ -307,6 +298,7 @@ def perform_login():
         status_lbl.config(text=f"❌ Error: {str(e)}", fg="#EF4444")
     finally:
         conn.close()
+
 # ============================================================
 # ACTION BUTTON & SIGNUP LINK
 # ============================================================
